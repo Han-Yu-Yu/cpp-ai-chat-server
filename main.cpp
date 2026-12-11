@@ -21,6 +21,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
+#include <unordered_set>
 
 #include "db.h"
 #include "llm.h"
@@ -134,6 +135,58 @@ MYSQL *getThreadDb(const char *dbPassword)
     }
     return holder.conn;
 }
+
+class ActiveConversations
+{
+public:
+    // 尝试占用 convId：成功返回 true；该会话正在处理中返回 false
+    bool tryAcquire(long long convId)
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        return active_.insert(convId).second;
+    }
+
+    // 释放 convId
+    void release(long long convId)
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        active_.erase(convId);
+    }
+
+private:
+    std::mutex mu_;
+    std::unordered_set<long long> active_;
+};
+
+class ConversationGuard
+{
+public:
+    ConversationGuard(ActiveConversations &tracker, long long convId)
+        : tracker_(tracker), convId_(convId), acquired_(tracker.tryAcquire(convId))
+    {
+    }
+
+    ~ConversationGuard()
+    {
+        if (acquired_)
+        {
+            tracker_.release(convId_);
+        }
+    }
+
+    // 禁止拷贝，防止同一个守卫被析构两次
+    ConversationGuard(const ConversationGuard &) = delete;
+    ConversationGuard &operator=(const ConversationGuard &) = delete;
+
+    bool acquired() const { return acquired_; }
+
+private:
+    ActiveConversations &tracker_;
+    long long convId_;
+    bool acquired_;
+};
+
+ActiveConversations activeConversations;
 
 // 自定义函数：收到数据时，由 Muduo 调用
 void onMessage(const muduo::net::TcpConnectionPtr &conn,
@@ -400,33 +453,42 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
                     }
                     else
                     {
-                        std::string summaryText;
-                        long long upToId = 0;
-                        int summarizedCount = 0;
-                        std::vector<std::pair<std::string, std::string>> messages;
-
-                        if (!loadConversationSummary(db, convId, summaryText, upToId, summarizedCount) ||
-                            !loadChatHistory(db, convId, messages, 20, upToId))
+                        ConversationGuard guard(activeConversations, convId);
+                        if (!guard.acquired())
                         {
-                            status = "500 Internal Server Error";
-                            responseBody = "database error";
+                            status = "409 Conflict";
+                            responseBody = "conversation busy";
                         }
                         else
                         {
-                            std::cout << "[chat] conv=" << convId
-                                      << " summarized_up_to_id=" << upToId
-                                      << " summarized_count=" << summarizedCount
-                                      << " recent_msgs=" << messages.size() << '\n';
+                            std::string summaryText;
+                            long long upToId = 0;
+                            int summarizedCount = 0;
+                            std::vector<std::pair<std::string, std::string>> messages;
 
-                            responseBody = submitChat(body, messages, status, summaryText);
-                            if (status == "200 OK")
+                            if (!loadConversationSummary(db, convId, summaryText, upToId, summarizedCount) ||
+                                !loadChatHistory(db, convId, messages, 20, upToId))
                             {
-                                const std::string userMsgId = generateMessageId();
-                                const std::string assistantMsgId = generateMessageId();
-                                if (!publishChatMessage(userMsgId, convId, username, "user", body) ||
-                                    !publishChatMessage(assistantMsgId, convId, username, "assistant", responseBody))
+                                status = "500 Internal Server Error";
+                                responseBody = "database error";
+                            }
+                            else
+                            {
+                                std::cout << "[chat] conv=" << convId
+                                          << " summarized_up_to_id=" << upToId
+                                          << " summarized_count=" << summarizedCount
+                                          << " recent_msgs=" << messages.size() << '\n';
+
+                                responseBody = submitChat(body, messages, status, summaryText);
+                                if (status == "200 OK")
                                 {
-                                    std::cerr << "投递聊天记录到 RabbitMQ 失败\n";
+                                    const std::string userMsgId = generateMessageId();
+                                    const std::string assistantMsgId = generateMessageId();
+                                    if (!publishChatMessage(userMsgId, convId, username, "user", body) ||
+                                        !publishChatMessage(assistantMsgId, convId, username, "assistant", responseBody))
+                                    {
+                                        std::cerr << "投递聊天记录到 RabbitMQ 失败\n";
+                                    }
                                 }
                             }
                         }
