@@ -9,18 +9,18 @@
 #include <vector>
 #include <utility>
 #include <algorithm>
-
 #include <muduo/net/Buffer.h>
 #include <muduo/net/EventLoop.h>
 #include <muduo/net/InetAddress.h>
 #include <muduo/net/TcpConnection.h>
 #include <muduo/net/TcpServer.h>
-
 #include <nlohmann/json.hpp>
-
 #include <curl/curl.h>
 #include <rabbitmq-c/amqp.h>
 #include <rabbitmq-c/tcp_socket.h>
+#include <mutex>
+#include <shared_mutex>
+#include <thread>
 
 #include "db.h"
 #include "llm.h"
@@ -48,20 +48,91 @@ std::string showChat()
     return "chat ready";
 }
 
-// 键是发给客户端的会话 ID，值是已验证的用户名。
-std::unordered_map<std::string, std::string> sessions;
-
-std::string createSession(std::string_view username)
+class SessionStore
 {
-    unsigned char randomBytes[32];
-    randombytes_buf(randomBytes, sizeof randomBytes);
+public:
+    // 写操作：生成新 session 并写入表（独占写锁）
+    std::string create(std::string_view username)
+    {
+        // 随机数生成不碰共享表，放在锁外面做，缩短持锁时间
+        unsigned char randomBytes[32];
+        randombytes_buf(randomBytes, sizeof randomBytes);
 
-    char hex[65];
-    sodium_bin2hex(hex, sizeof hex, randomBytes, sizeof randomBytes);
+        char hex[65];
+        sodium_bin2hex(hex, sizeof hex, randomBytes, sizeof randomBytes);
+        std::string sessionId(hex);
 
-    std::string sessionId(hex);
-    sessions[sessionId] = std::string(username);
-    return sessionId;
+        {
+            std::unique_lock<std::shared_mutex> lock(mu_);
+            sessions_[sessionId] = std::string(username);
+        }
+        return sessionId;
+    }
+
+    // 读操作：查用户名并按值拷贝返回，查不到返回 ""（共享读锁）
+    std::string find(const std::string &sessionId) const
+    {
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        const auto it = sessions_.find(sessionId);
+        if (it == sessions_.end())
+        {
+            return "";
+        }
+        return it->second;
+    }
+
+    // 写操作：撤销 session（独占写锁）
+    void erase(const std::string &sessionId)
+    {
+        std::unique_lock<std::shared_mutex> lock(mu_);
+        sessions_.erase(sessionId);
+    }
+
+private:
+    // mutable 允许在 const 成员函数 find() 里上读锁
+    mutable std::shared_mutex mu_;
+    std::unordered_map<std::string, std::string> sessions_;
+};
+
+SessionStore sessionStore;
+
+// RAII 包装：线程退出时析构函数自动关闭本线程的 MySQL 连接
+struct ThreadLocalDb
+{
+    MYSQL *conn = nullptr;
+    ~ThreadLocalDb()
+    {
+        if (conn != nullptr)
+        {
+            mysql_close(conn);
+        }
+    }
+};
+
+// 每条 I/O 线程首次查库时建立 1 条自己专属的 MySQL 长连接，后续复用
+MYSQL *getThreadDb(const char *dbPassword)
+{
+    thread_local ThreadLocalDb holder;
+    if (holder.conn == nullptr)
+    {
+        MYSQL *conn = mysql_init(nullptr);
+        if (conn == nullptr)
+        {
+            return nullptr;
+        }
+        if (mysql_real_connect(conn, "localhost", "cpp_reader",
+                               dbPassword, "cpp_learning", 3306, nullptr, 0) == nullptr)
+        {
+            std::cerr << "[db] thread " << std::this_thread::get_id()
+                      << " connect failed: " << mysql_error(conn) << '\n';
+            mysql_close(conn);
+            return nullptr;
+        }
+        holder.conn = conn;
+        std::cout << "[db] thread " << std::this_thread::get_id()
+                  << " connected to MySQL\n";
+    }
+    return holder.conn;
 }
 
 // 自定义函数：收到数据时，由 Muduo 调用
@@ -201,16 +272,14 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
         }
         else if (method == "POST" && target == "/chat")
         {
-            const auto it = sessions.find(requestSessionId);
-
-            if (it == sessions.end())
+            const std::string username = sessionStore.find(requestSessionId);
+            if (username.empty())
             {
                 status = "401 Unauthorized";
                 responseBody = "chat required";
             }
             else
             {
-                const std::string &username = it->second;
                 std::vector<std::pair<std::string, std::string>> messages;
 
                 if (!loadChatHistory(db, 0LL, messages))
@@ -237,8 +306,8 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
         }
         else if (method == "POST" && target == "/conversations")
         {
-            const auto it = sessions.find(requestSessionId);
-            if (it == sessions.end())
+            const std::string username = sessionStore.find(requestSessionId);
+            if (username.empty())
             {
                 status = "401 Unauthorized";
                 responseBody = "login required";
@@ -247,7 +316,7 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
             {
                 long long newId = 0;
                 const std::string_view title = body.empty() ? "新对话" : body;
-                if (!createConversation(db, it->second, title, newId))
+                if (!createConversation(db, username, title, newId))
                 {
                     status = "500 Internal Server Error";
                     responseBody = "database error";
@@ -264,8 +333,8 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
         }
         else if (method == "GET" && target == "/conversations")
         {
-            const auto it = sessions.find(requestSessionId);
-            if (it == sessions.end())
+            const std::string username = sessionStore.find(requestSessionId);
+            if (username.empty())
             {
                 status = "401 Unauthorized";
                 responseBody = "login required";
@@ -273,7 +342,7 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
             else
             {
                 std::vector<std::pair<long long, std::string>> convs;
-                if (!listConversations(db, it->second, convs))
+                if (!listConversations(db, username, convs)) // 原来是 it->second
                 {
                     status = "500 Internal Server Error";
                     responseBody = "database error";
@@ -295,8 +364,8 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
                  target.substr(0, 15) == "/conversations/" &&
                  target.substr(target.size() - 5) == "/chat")
         {
-            const auto it = sessions.find(requestSessionId);
-            if (it == sessions.end())
+            const std::string username = sessionStore.find(requestSessionId);
+            if (username.empty())
             {
                 status = "401 Unauthorized";
                 responseBody = "login required";
@@ -313,7 +382,6 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
                 }
                 else
                 {
-                    const std::string &username = it->second;
                     const int ownerCheck = checkConversationOwner(db, convId, username);
                     if (ownerCheck == -1)
                     {
@@ -455,16 +523,15 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
                     status = "200 OK";
                     responseBody = "password verified";
 
-                    const std::string sessionId = createSession(username);
+                    const std::string sessionId = sessionStore.create(username);
                     cookieHeader = "Set-Cookie: session_id=" + sessionId + "; Path=/; HttpOnly\r\n";
                 }
             }
         }
         else if (method == "GET" && target == "/me")
         {
-            const auto it = sessions.find(requestSessionId);
-
-            if (it == sessions.end())
+            const std::string username = sessionStore.find(requestSessionId);
+            if (username.empty())
             {
                 status = "401 Unauthorized";
                 responseBody = "login required";
@@ -472,12 +539,12 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
             else
             {
                 status = "200 OK";
-                responseBody = it->second;
+                responseBody = username;
             }
         }
         else if (method == "POST" && target == "/logout")
         {
-            sessions.erase(requestSessionId);
+            sessionStore.erase(requestSessionId);
             cookieHeader = "Set-Cookie: session_id=; Path=/; Max-Age=0; HttpOnly\r\n";
 
             status = "200 OK";
@@ -538,11 +605,31 @@ int main()
 
     // Muduo 提供连接、缓冲区和时间。lambda 捕获 db 并补成第四个参数。
     server.setConnectionCallback(onConnection);
-    server.setMessageCallback([db](const muduo::net::TcpConnectionPtr &conn,
-                                   muduo::net::Buffer *buffer,
-                                   muduo::Timestamp time)
-                              { onMessage(conn, buffer, time, db); });
+    // 启动自检通过后，主线程这条连接可以关掉（或者留到退出前关），
+    // 后面 4 条 I/O 线程各自通过 getThreadDb(dbPassword) 用自己的连接。
 
+    server.setMessageCallback(
+        [password](const muduo::net::TcpConnectionPtr &conn,
+                   muduo::net::Buffer *buffer,
+                   muduo::Timestamp receiveTime)
+        {
+            MYSQL *threadDb = getThreadDb(password);
+            if (threadDb == nullptr)
+            {
+                const std::string err =
+                    "HTTP/1.1 500 Internal Server Error\r\n"
+                    "Content-Length: 14\r\n"
+                    "Connection: close\r\n"
+                    "\r\n"
+                    "database error";
+                conn->send(err);
+                conn->shutdown();
+                return;
+            }
+            onMessage(conn, buffer, receiveTime, threadDb);
+        });
+
+    server.setThreadNum(4); // 开启 4 条 I/O 子线程（主从 Reactor）
     server.start();
 
     std::cout << "server started at 127.0.0.1:9000"
