@@ -5,7 +5,7 @@ set(MUDUO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/muduo")
 
 find_package(Threads REQUIRED)
 
-add_executable(server main.cpp)
+add_executable(server main.cpp db.cpp llm.cpp mq.cpp)
 
 set_target_properties(server PROPERTIES
     CXX_STANDARD 17

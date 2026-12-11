@@ -22,6 +22,10 @@
 #include <rabbitmq-c/amqp.h>
 #include <rabbitmq-c/tcp_socket.h>
 
+#include "db.h"
+#include "llm.h"
+#include "mq.h"
+
 // 自定义函数：连接建立或断开时，由 Muduo 调用
 // 连接事件只记录日志，HTTP 请求在 onMessage 中处理。
 void onConnection(const muduo::net::TcpConnectionPtr &conn)
@@ -44,414 +48,6 @@ std::string showChat()
     return "chat ready";
 }
 
-std::string makeChatRequest(
-    std::string_view question,
-    const std::vector<std::pair<std::string, std::string>> &previousMessages)
-{
-    nlohmann::json messages = nlohmann::json::array();
-
-    for (const auto &[role, content] : previousMessages)
-    {
-        messages.push_back({{"role", role}, {"content", content}});
-    }
-
-    messages.push_back({{"role", "user"}, {"content", std::string(question)}});
-
-    nlohmann::json request;
-    request["model"] = "deepseek-flash";
-    request["messages"] = messages;
-    return request.dump();
-}
-
-std::size_t collectResponse(char *data, std::size_t size,
-                            std::size_t count, void *userData)
-{
-    const std::size_t bytes = size * count;
-    auto *response = static_cast<std::string *>(userData);
-
-    try
-    {
-        response->append(data, bytes);
-    }
-    catch (...)
-    {
-        return 0;
-    }
-
-    return bytes;
-}
-
-// POST /chat 把请求正文复制进响应字符串。
-std::string submitChat(
-    std::string_view question,
-    const std::vector<std::pair<std::string, std::string>> &previousMessages,
-    std::string &status)
-{
-    status = "500 Internal Server Error";
-    const char *apiKey = std::getenv("DEEPSEEK_API_KEY");
-    if (apiKey == nullptr || *apiKey == '\0')
-        return "server missing DeepSeek key";
-
-    // payload 是要发出去的请求正文，reply 用于接收模型平台的响应正文。
-    std::string payload;
-    try
-    {
-        payload = makeChatRequest(question, previousMessages);
-    }
-    catch (const nlohmann::json::exception &)
-    {
-        status = "400 Bad Request";
-        return "question must be UTF-8 text";
-    }
-    std::string reply;
-
-    CURL *curl = curl_easy_init();
-    if (!curl)
-        return "could not initialize curl";
-
-    curl_slist *headers = curl_slist_append(nullptr, "Content-Type: application/json");
-    // 每个 setopt 都在配置同一次请求。所有设置都成功，才发送。
-    bool ready = headers && curl_easy_setopt(curl, CURLOPT_URL, "https://api.deepseek.com/chat/completions") == CURLE_OK && curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) == CURLE_OK && curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_BEARER) == CURLE_OK && curl_easy_setopt(curl, CURLOPT_XOAUTH2_BEARER, apiKey) == CURLE_OK && curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload.c_str()) == CURLE_OK && curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collectResponse) == CURLE_OK && curl_easy_setopt(curl, CURLOPT_WRITEDATA, static_cast<void *>(&reply)) == CURLE_OK && curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L) == CURLE_OK;
-
-    // perform 执行请求。收到的每一段数据都会交给 collectResponse，追加进 reply。
-    CURLcode result = ready ? curl_easy_perform(curl) : CURLE_FAILED_INIT;
-    long httpCode = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-    curl_easy_cleanup(curl);
-    curl_slist_free_all(headers);
-
-    if (!ready)
-        return "could not configure curl";
-    if (result == CURLE_OPERATION_TIMEDOUT)
-    {
-        status = "504 Gateway Timeout";
-        return "DeepSeek timed out";
-    }
-    status = "502 Bad Gateway";
-    if (result != CURLE_OK)
-        return "could not reach DeepSeek";
-    if (httpCode != 200)
-        return "DeepSeek returned HTTP " + std::to_string(httpCode);
-
-    // 这个 reply 就是上次用终端 curl 时屏幕上看到的整份 JSON。
-    try
-    {
-        auto json = nlohmann::json::parse(reply);
-        std::string answer = json.at("choices").at(0).at("message").at("content").get<std::string>();
-        status = "200 OK";
-        return answer;
-    }
-    catch (const nlohmann::json::exception &)
-    {
-        return "unexpected DeepSeek response";
-    }
-}
-
-// 早期路径参数演示。当前用户路由改用 findUser 查询数据库。
-std::string showUser(std::string_view userId)
-{
-    return "user id: " + std::string(userId);
-}
-
-// 返回 1 表示查到，0 表示没有匹配行，-1 表示数据库操作失败。
-// db 由 main 登录后传入。userId 来自 URL，name 引用调用方的字符串。
-int findUser(MYSQL *db, unsigned long long userId, std::string &name)
-{
-    // stmt 管理本次预处理语句，db 连接继续留给后续请求使用。
-    MYSQL_STMT *stmt = mysql_stmt_init(db);
-    if (stmt == nullptr)
-    {
-        std::cerr << mysql_error(db) << '\n';
-        return -1;
-    }
-
-    // SQL 结构固定，问号的值由下面的绑定提供。
-    const std::string sql = "SELECT name FROM lesson_users WHERE id = ?";
-
-    // 输入绑定说明整数存在哪个地址，以及如何解释这个整数。
-    MYSQL_BIND input{};
-    input.buffer_type = MYSQL_TYPE_LONGLONG;
-    input.buffer = &userId;
-    input.is_unsigned = true;
-
-    // 按准备 SQL、绑定 ID、执行查询的顺序调用，任何一步失败就停止。
-    if (mysql_stmt_prepare(stmt, sql.c_str(), sql.size()) != 0 ||
-        mysql_stmt_bind_param(stmt, &input) != 0 ||
-        mysql_stmt_execute(stmt) != 0)
-    {
-        std::cerr << mysql_stmt_error(stmt) << '\n';
-        mysql_stmt_close(stmt);
-        return -1;
-    }
-
-    // 输出绑定指定 MySQL 将名字和实际字节数分别写到哪里。
-    char nameBytes[401]{};
-    unsigned long nameLength = 0;
-
-    MYSQL_BIND output{};
-    output.buffer_type = MYSQL_TYPE_STRING;
-    output.buffer = nameBytes;
-    output.buffer_length = sizeof(nameBytes);
-    output.length = &nameLength;
-
-    if (mysql_stmt_bind_result(stmt, &output) != 0)
-    {
-        std::cerr << mysql_stmt_error(stmt) << '\n';
-        mysql_stmt_close(stmt);
-        return -1;
-    }
-
-    // fetch 才取出一行。查到 Alice 时，数组收到 Alice，长度收到 5。
-    const int fetchStatus = mysql_stmt_fetch(stmt);
-    if (fetchStatus == 0)
-    {
-        // 把局部数组里的字节复制给调用者，语句关闭后 name 仍可用。
-        name.assign(nameBytes, nameLength);
-        mysql_stmt_close(stmt);
-        return 1;
-    }
-
-    if (fetchStatus == MYSQL_NO_DATA)
-    {
-        mysql_stmt_close(stmt);
-        return 0;
-    }
-
-    std::cerr << "读取查询结果失败或结果被截断：" << mysql_stmt_error(stmt) << '\n';
-    mysql_stmt_close(stmt);
-    return -1;
-}
-
-// 查到返回 1，查不到返回 0，数据库操作失败返回 -1。
-int findPasswordHash(MYSQL *db, std::string_view username, std::string &hash)
-{
-    MYSQL_STMT *stmt = mysql_stmt_init(db);
-    if (stmt == nullptr)
-    {
-        std::cerr << mysql_error(db) << '\n';
-        return -1;
-    }
-
-    // 用可写的字符串保存用户名，供 C 接口的 buffer 指向。
-    std::string usernameText(username);
-    unsigned long usernameLength = usernameText.size();
-
-    MYSQL_BIND input{};
-    input.buffer_type = MYSQL_TYPE_STRING;
-    input.buffer = usernameText.data();
-    input.buffer_length = usernameLength;
-    input.length = &usernameLength;
-
-    const std::string sql =
-        "SELECT password_hash FROM lesson_accounts WHERE username = ?";
-
-    if (mysql_stmt_prepare(stmt, sql.c_str(), sql.size()) != 0 ||
-        mysql_stmt_bind_param(stmt, &input) != 0 ||
-        mysql_stmt_execute(stmt) != 0)
-    {
-        std::cerr << mysql_stmt_error(stmt) << '\n';
-        mysql_stmt_close(stmt);
-        return -1;
-    }
-
-    char hashBytes[256]{};
-    unsigned long hashLength = 0;
-
-    MYSQL_BIND output{};
-    output.buffer_type = MYSQL_TYPE_STRING;
-    output.buffer = hashBytes;
-    output.buffer_length = sizeof(hashBytes);
-    output.length = &hashLength;
-
-    if (mysql_stmt_bind_result(stmt, &output) != 0)
-    {
-        std::cerr << mysql_stmt_error(stmt) << '\n';
-        mysql_stmt_close(stmt);
-        return -1;
-    }
-
-    const int fetched = mysql_stmt_fetch(stmt);
-    if (fetched == 0)
-    {
-        hash.assign(hashBytes, hashLength);
-        mysql_stmt_close(stmt);
-        return 1;
-    }
-
-    if (fetched != MYSQL_NO_DATA)
-    {
-        std::cerr << "读取密码哈希失败或结果被截断\n";
-    }
-
-    mysql_stmt_close(stmt);
-    return fetched == MYSQL_NO_DATA ? 0 : -1;
-}
-
-// 往 chat_messages 插入一条记录，成功返回 true，失败返回 false。
-bool appendChatMessage(MYSQL *db,
-                       std::string_view username,
-                       std::string_view role,
-                       std::string_view content)
-{
-    MYSQL_STMT *stmt = mysql_stmt_init(db);
-    if (stmt == nullptr)
-    {
-        std::cerr << mysql_error(db) << '\n';
-        return false;
-    }
-
-    const std::string sql =
-        "INSERT INTO chat_messages (username, role, content) VALUES (?, ?, ?)";
-
-    std::string usernameText(username);
-    std::string roleText(role);
-    std::string contentText(content);
-    unsigned long usernameLen = usernameText.size();
-    unsigned long roleLen = roleText.size();
-    unsigned long contentLen = contentText.size();
-
-    MYSQL_BIND params[3]{};
-    params[0].buffer_type = MYSQL_TYPE_STRING;
-    params[0].buffer = usernameText.data();
-    params[0].buffer_length = usernameLen;
-    params[0].length = &usernameLen;
-
-    params[1].buffer_type = MYSQL_TYPE_STRING;
-    params[1].buffer = roleText.data();
-    params[1].buffer_length = roleLen;
-    params[1].length = &roleLen;
-
-    params[2].buffer_type = MYSQL_TYPE_STRING;
-    params[2].buffer = contentText.data();
-    params[2].buffer_length = contentLen;
-    params[2].length = &contentLen;
-
-    if (mysql_stmt_prepare(stmt, sql.c_str(), sql.size()) != 0 ||
-        mysql_stmt_bind_param(stmt, params) != 0 ||
-        mysql_stmt_execute(stmt) != 0)
-    {
-        std::cerr << "写入聊天记录失败：" << mysql_stmt_error(stmt) << '\n';
-        mysql_stmt_close(stmt);
-        return false;
-    }
-
-    mysql_stmt_close(stmt);
-    return true;
-}
-
-// 读取某用户最近 limit 条聊天记录（按从旧到新顺序放进 messages）。
-// 查询成功返回 true（0 条也算 true），数据库报错返回 false。
-bool loadChatHistory(MYSQL *db,
-                     std::string_view username,
-                     std::vector<std::pair<std::string, std::string>> &messages,
-                     int limit = 20)
-{
-    messages.clear();
-
-    MYSQL_STMT *stmt = mysql_stmt_init(db);
-    if (stmt == nullptr)
-    {
-        std::cerr << mysql_error(db) << '\n';
-        return false;
-    }
-
-    const std::string sql =
-        "SELECT role, content FROM chat_messages "
-        "WHERE username = ? ORDER BY id DESC LIMIT ?";
-
-    std::string usernameText(username);
-    unsigned long usernameLen = usernameText.size();
-
-    MYSQL_BIND params[2]{};
-    params[0].buffer_type = MYSQL_TYPE_STRING;
-    params[0].buffer = usernameText.data();
-    params[0].buffer_length = usernameLen;
-    params[0].length = &usernameLen;
-
-    params[1].buffer_type = MYSQL_TYPE_LONG;
-    params[1].buffer = &limit;
-
-    if (mysql_stmt_prepare(stmt, sql.c_str(), sql.size()) != 0 ||
-        mysql_stmt_bind_param(stmt, params) != 0 ||
-        mysql_stmt_execute(stmt) != 0)
-    {
-        std::cerr << "查询聊天记录失败：" << mysql_stmt_error(stmt) << '\n';
-        mysql_stmt_close(stmt);
-        return false;
-    }
-
-    char roleBuf[32]{};
-    unsigned long roleLen = 0;
-    char contentBuf[4096]{};
-    unsigned long contentLen = 0;
-
-    MYSQL_BIND result[2]{};
-    result[0].buffer_type = MYSQL_TYPE_STRING;
-    result[0].buffer = roleBuf;
-    result[0].buffer_length = sizeof(roleBuf);
-    result[0].length = &roleLen;
-
-    result[1].buffer_type = MYSQL_TYPE_STRING;
-    result[1].buffer = contentBuf;
-    params[1].is_unsigned = false;
-    result[1].buffer_length = sizeof(contentBuf);
-    result[1].length = &contentLen;
-
-    if (mysql_stmt_bind_result(stmt, result) != 0 ||
-        mysql_stmt_store_result(stmt) != 0)
-    {
-        std::cerr << "绑定聊天记录结果失败：" << mysql_stmt_error(stmt) << '\n';
-        mysql_stmt_close(stmt);
-        return false;
-    }
-
-    while (true)
-    {
-        const int fetched = mysql_stmt_fetch(stmt);
-        if (fetched == MYSQL_NO_DATA)
-        {
-            break;
-        }
-        if (fetched != 0 && fetched != MYSQL_DATA_TRUNCATED)
-        {
-            std::cerr << "读取聊天记录失败：" << mysql_stmt_error(stmt) << '\n';
-            mysql_stmt_close(stmt);
-            return false;
-        }
-
-        std::string role(roleBuf, std::min<unsigned long>(roleLen, sizeof(roleBuf)));
-        std::string content;
-
-        if (fetched == MYSQL_DATA_TRUNCATED && contentLen > sizeof(contentBuf))
-        {
-            // 正文超过 4096 字节，按真实长度扩容再把第 1 列（content）完整取出来
-            content.resize(contentLen);
-            MYSQL_BIND fullContent{};
-            fullContent.buffer_type = MYSQL_TYPE_STRING;
-            fullContent.buffer = content.data();
-            fullContent.buffer_length = contentLen;
-            fullContent.length = &contentLen;
-            if (mysql_stmt_fetch_column(stmt, &fullContent, 1, 0) != 0)
-            {
-                std::cerr << "读取长消息失败：" << mysql_stmt_error(stmt) << '\n';
-                mysql_stmt_close(stmt);
-                return false;
-            }
-        }
-        else
-        {
-            content.assign(contentBuf, contentLen);
-        }
-
-        messages.emplace_back(std::move(role), std::move(content));
-    }
-
-    mysql_stmt_close(stmt);
-    // SQL 是按 id DESC 倒序取的最新 N 条，这里翻回“从旧到新”
-    std::reverse(messages.begin(), messages.end());
-    return true;
-}
-
 // 键是发给客户端的会话 ID，值是已验证的用户名。
 std::unordered_map<std::string, std::string> sessions;
 
@@ -466,84 +62,6 @@ std::string createSession(std::string_view username)
     std::string sessionId(hex);
     sessions[sessionId] = std::string(username);
     return sessionId;
-}
-
-// 生成 32 位十六进制唯一消息 ID（用于 RabbitMQ 幂等去重）
-std::string generateMessageId()
-{
-    unsigned char randomBytes[16];
-    randombytes_buf(randomBytes, sizeof(randomBytes));
-    char hex[33];
-    sodium_bin2hex(hex, sizeof(hex), randomBytes, sizeof(randomBytes));
-    return std::string(hex);
-}
-
-// 生产者：把 1 条聊天记录打包成 JSON，持久化投递到 RabbitMQ 的 chat_messages_queue
-bool publishChatMessage(std::string_view messageId,
-                        std::string_view username,
-                        std::string_view role,
-                        std::string_view content)
-{
-    nlohmann::json msg;
-    msg["message_id"] = std::string(messageId);
-    msg["username"] = std::string(username);
-    msg["role"] = std::string(role);
-    msg["content"] = std::string(content);
-    const std::string payload = msg.dump();
-
-    amqp_connection_state_t mq = amqp_new_connection();
-    amqp_socket_t *socket = amqp_tcp_socket_new(mq);
-    if (socket == nullptr || amqp_socket_open(socket, "127.0.0.1", 5672) != AMQP_STATUS_OK)
-    {
-        std::cerr << "[server] 连接 RabbitMQ 失败\n";
-        amqp_destroy_connection(mq);
-        return false;
-    }
-
-    auto cleanup = [&]()
-    {
-        amqp_channel_close(mq, 1, AMQP_REPLY_SUCCESS);
-        amqp_connection_close(mq, AMQP_REPLY_SUCCESS);
-        amqp_destroy_connection(mq);
-    };
-
-    if (amqp_login(mq, "/", 0, 131072, 0, AMQP_SASL_METHOD_PLAIN, "guest", "guest").reply_type != AMQP_RESPONSE_NORMAL)
-    {
-        amqp_destroy_connection(mq);
-        return false;
-    }
-
-    amqp_channel_open(mq, 1);
-    if (amqp_get_rpc_reply(mq).reply_type != AMQP_RESPONSE_NORMAL)
-    {
-        cleanup();
-        return false;
-    }
-
-    const char *queueName = "chat_messages_queue";
-    amqp_queue_declare(mq, 1, amqp_cstring_bytes(queueName),
-                       0, /*durable=*/1, 0, 0, amqp_empty_table);
-    if (amqp_get_rpc_reply(mq).reply_type != AMQP_RESPONSE_NORMAL)
-    {
-        cleanup();
-        return false;
-    }
-
-    // delivery_mode = 2：消息持久化写盘，防止 RabbitMQ 重启丢消息
-    amqp_basic_properties_t props{};
-    props._flags = AMQP_BASIC_CONTENT_TYPE_FLAG | AMQP_BASIC_DELIVERY_MODE_FLAG;
-    props.content_type = amqp_cstring_bytes("application/json");
-    props.delivery_mode = 2;
-
-    const int rc = amqp_basic_publish(
-        mq, 1,
-        amqp_cstring_bytes(""),        // 默认交换机
-        amqp_cstring_bytes(queueName), // routing_key = 队列名
-        0, 0, &props,
-        amqp_cstring_bytes(payload.c_str()));
-
-    cleanup();
-    return rc == AMQP_STATUS_OK;
 }
 
 // 自定义函数：收到数据时，由 Muduo 调用
@@ -695,7 +213,7 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
                 const std::string &username = it->second;
                 std::vector<std::pair<std::string, std::string>> messages;
 
-                if (!loadChatHistory(db, username, messages))
+                if (!loadChatHistory(db, 0LL, messages))
                 {
                     status = "500 Internal Server Error";
                     responseBody = "database error";
@@ -708,10 +226,131 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
                     {
                         const std::string userMsgId = generateMessageId();
                         const std::string assistantMsgId = generateMessageId();
-                        if (!publishChatMessage(userMsgId, username, "user", body) ||
-                            !publishChatMessage(assistantMsgId, username, "assistant", responseBody))
+                        if (!publishChatMessage(userMsgId, 0LL, username, "user", body) ||
+                            !publishChatMessage(assistantMsgId, 0LL, username, "assistant", responseBody))
                         {
                             std::cerr << "投递聊天记录到 RabbitMQ 失败\n";
+                        }
+                    }
+                }
+            }
+        }
+        else if (method == "POST" && target == "/conversations")
+        {
+            const auto it = sessions.find(requestSessionId);
+            if (it == sessions.end())
+            {
+                status = "401 Unauthorized";
+                responseBody = "login required";
+            }
+            else
+            {
+                long long newId = 0;
+                const std::string_view title = body.empty() ? "新对话" : body;
+                if (!createConversation(db, it->second, title, newId))
+                {
+                    status = "500 Internal Server Error";
+                    responseBody = "database error";
+                }
+                else
+                {
+                    status = "200 OK";
+                    nlohmann::json resp;
+                    resp["conversation_id"] = newId;
+                    resp["title"] = std::string(title);
+                    responseBody = resp.dump();
+                }
+            }
+        }
+        else if (method == "GET" && target == "/conversations")
+        {
+            const auto it = sessions.find(requestSessionId);
+            if (it == sessions.end())
+            {
+                status = "401 Unauthorized";
+                responseBody = "login required";
+            }
+            else
+            {
+                std::vector<std::pair<long long, std::string>> convs;
+                if (!listConversations(db, it->second, convs))
+                {
+                    status = "500 Internal Server Error";
+                    responseBody = "database error";
+                }
+                else
+                {
+                    status = "200 OK";
+                    nlohmann::json arr = nlohmann::json::array();
+                    for (const auto &[id, title] : convs)
+                    {
+                        arr.push_back({{"conversation_id", id}, {"title", title}});
+                    }
+                    responseBody = arr.dump();
+                }
+            }
+        }
+        else if (method == "POST" &&
+                 target.size() > 20 &&
+                 target.substr(0, 15) == "/conversations/" &&
+                 target.substr(target.size() - 5) == "/chat")
+        {
+            const auto it = sessions.find(requestSessionId);
+            if (it == sessions.end())
+            {
+                status = "401 Unauthorized";
+                responseBody = "login required";
+            }
+            else
+            {
+                const std::string_view idText = target.substr(15, target.size() - 20);
+                long long convId = 0;
+                const auto parsed = std::from_chars(idText.data(), idText.data() + idText.size(), convId);
+                if (parsed.ec != std::errc{} || parsed.ptr != idText.data() + idText.size() || convId <= 0)
+                {
+                    status = "400 Bad Request";
+                    responseBody = "invalid conversation id";
+                }
+                else
+                {
+                    const std::string &username = it->second;
+                    const int ownerCheck = checkConversationOwner(db, convId, username);
+                    if (ownerCheck == -1)
+                    {
+                        status = "500 Internal Server Error";
+                        responseBody = "database error";
+                    }
+                    else if (ownerCheck == 0)
+                    {
+                        status = "404 Not Found";
+                        responseBody = "conversation not found";
+                    }
+                    else if (ownerCheck == -2)
+                    {
+                        status = "403 Forbidden";
+                        responseBody = "forbidden";
+                    }
+                    else
+                    {
+                        std::vector<std::pair<std::string, std::string>> messages;
+                        if (!loadChatHistory(db, convId, messages))
+                        {
+                            status = "500 Internal Server Error";
+                            responseBody = "database error";
+                        }
+                        else
+                        {
+                            responseBody = submitChat(body, messages, status);
+                            if (status == "200 OK")
+                            {
+                                const std::string userMsgId = generateMessageId();
+                                const std::string assistantMsgId = generateMessageId();
+                                if (!publishChatMessage(userMsgId, convId, username, "user", body) ||
+                                    !publishChatMessage(assistantMsgId, convId, username, "assistant", responseBody))
+                                {
+                                    std::cerr << "投递聊天记录到 RabbitMQ 失败\n";
+                                }
+                            }
                         }
                     }
                 }
