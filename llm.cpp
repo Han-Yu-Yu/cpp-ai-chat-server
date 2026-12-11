@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <curl/curl.h>
+#include <iostream>
 #include <nlohmann/json.hpp>
 
 namespace
@@ -25,9 +26,19 @@ std::size_t collectResponse(char *data, std::size_t size,
 
 std::string makeChatRequest(
     std::string_view question,
-    const std::vector<std::pair<std::string, std::string>> &previousMessages)
+    const std::vector<std::pair<std::string, std::string>> &previousMessages,
+    std::string_view summaryText)
 {
     nlohmann::json messages = nlohmann::json::array();
+
+    if (!summaryText.empty())
+    {
+        messages.push_back({
+            {"role", "system"},
+            {"content", "以下是本段对话早期历史的摘要（如与后续最新消息冲突，以最新消息为准）：\n" + std::string(summaryText)}
+        });
+    }
+
     for (const auto &[role, content] : previousMessages)
     {
         messages.push_back({{"role", role}, {"content", content}});
@@ -43,7 +54,8 @@ std::string makeChatRequest(
 std::string submitChat(
     std::string_view question,
     const std::vector<std::pair<std::string, std::string>> &previousMessages,
-    std::string &status)
+    std::string &status,
+    std::string_view summaryText)
 {
     status = "500 Internal Server Error";
     const char *apiKey = std::getenv("DEEPSEEK_API_KEY");
@@ -53,7 +65,7 @@ std::string submitChat(
     std::string payload;
     try
     {
-        payload = makeChatRequest(question, previousMessages);
+        payload = makeChatRequest(question, previousMessages, summaryText);
     }
     catch (const nlohmann::json::exception &)
     {
@@ -100,6 +112,15 @@ std::string submitChat(
     {
         auto json = nlohmann::json::parse(reply);
         std::string answer = json.at("choices").at(0).at("message").at("content").get<std::string>();
+        if (json.contains("usage") && json["usage"].is_object())
+        {
+            const auto &u = json["usage"];
+            std::cout << "[llm] has_summary=" << (!summaryText.empty() ? 1 : 0)
+                      << " recent_msgs=" << previousMessages.size()
+                      << " prompt_tokens=" << u.value("prompt_tokens", -1)
+                      << " completion_tokens=" << u.value("completion_tokens", -1)
+                      << '\n';
+        }
         status = "200 OK";
         return answer;
     }

@@ -41,3 +41,12 @@ set_target_properties(chat_worker PROPERTIES
 target_compile_options(chat_worker PRIVATE -Wall -Wextra)
 target_include_directories(chat_worker PRIVATE /usr/include/mysql)
 target_link_libraries(chat_worker PRIVATE mysqlclient rabbitmq)
+add_executable(summary_worker summary_worker.cpp)
+set_target_properties(summary_worker PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO
+)
+target_compile_options(summary_worker PRIVATE -Wall -Wextra)
+target_include_directories(summary_worker PRIVATE /usr/include/mysql)
+target_link_libraries(summary_worker PRIVATE mysqlclient CURL::libcurl)

@@ -332,15 +332,25 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
                     }
                     else
                     {
+                        std::string summaryText;
+                        long long upToId = 0;
+                        int summarizedCount = 0;
                         std::vector<std::pair<std::string, std::string>> messages;
-                        if (!loadChatHistory(db, convId, messages))
+
+                        if (!loadConversationSummary(db, convId, summaryText, upToId, summarizedCount) ||
+                            !loadChatHistory(db, convId, messages, 20, upToId))
                         {
                             status = "500 Internal Server Error";
                             responseBody = "database error";
                         }
                         else
                         {
-                            responseBody = submitChat(body, messages, status);
+                            std::cout << "[chat] conv=" << convId
+                                      << " summarized_up_to_id=" << upToId
+                                      << " summarized_count=" << summarizedCount
+                                      << " recent_msgs=" << messages.size() << '\n';
+
+                            responseBody = submitChat(body, messages, status, summaryText);
                             if (status == "200 OK")
                             {
                                 const std::string userMsgId = generateMessageId();

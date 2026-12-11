@@ -100,7 +100,8 @@ int findPasswordHash(MYSQL *db, std::string_view username, std::string &hash)
 bool loadChatHistory(MYSQL *db,
                      long long conversationId,
                      std::vector<std::pair<std::string, std::string>> &messages,
-                     int limit)
+                     int limit,
+                     long long afterId)
 {
     messages.clear();
     MYSQL_STMT *stmt = mysql_stmt_init(db);
@@ -108,15 +109,19 @@ bool loadChatHistory(MYSQL *db,
 
     const std::string sql =
         "SELECT role, content FROM chat_messages "
-        "WHERE conversation_id = ? ORDER BY id DESC LIMIT ?";
+        "WHERE conversation_id = ? AND id > ? ORDER BY id DESC LIMIT ?";
 
-    MYSQL_BIND params[2]{};
+    MYSQL_BIND params[3]{};
     params[0].buffer_type = MYSQL_TYPE_LONGLONG;
     params[0].buffer = &conversationId;
     params[0].is_unsigned = false;
 
-    params[1].buffer_type = MYSQL_TYPE_LONG;
-    params[1].buffer = &limit;
+    params[1].buffer_type = MYSQL_TYPE_LONGLONG;
+    params[1].buffer = &afterId;
+    params[1].is_unsigned = false;
+
+    params[2].buffer_type = MYSQL_TYPE_LONG;
+    params[2].buffer = &limit;
 
     if (mysql_stmt_prepare(stmt, sql.c_str(), sql.size()) != 0 ||
         mysql_stmt_bind_param(stmt, params) != 0 ||
@@ -185,6 +190,98 @@ bool loadChatHistory(MYSQL *db,
 
     mysql_stmt_close(stmt);
     std::reverse(messages.begin(), messages.end());
+    return true;
+}
+
+bool loadConversationSummary(MYSQL *db,
+                             long long conversationId,
+                             std::string &summaryText,
+                             long long &summarizedUpToId,
+                             int &summarizedMsgCount)
+{
+    summaryText.clear();
+    summarizedUpToId = 0;
+    summarizedMsgCount = 0;
+
+    MYSQL_STMT *stmt = mysql_stmt_init(db);
+    if (stmt == nullptr) return false;
+
+    const std::string sql =
+        "SELECT COALESCE(summary_text, ''), summarized_up_to_id, summarized_msg_count "
+        "FROM conversations WHERE id = ?";
+
+    MYSQL_BIND param{};
+    param.buffer_type = MYSQL_TYPE_LONGLONG;
+    param.buffer = &conversationId;
+    param.is_unsigned = false;
+
+    if (mysql_stmt_prepare(stmt, sql.c_str(), sql.size()) != 0 ||
+        mysql_stmt_bind_param(stmt, &param) != 0 ||
+        mysql_stmt_execute(stmt) != 0)
+    {
+        std::cerr << "读取对话摘要失败：" << mysql_stmt_error(stmt) << '\n';
+        mysql_stmt_close(stmt);
+        return false;
+    }
+
+    char summaryBuf[8192]{};
+    unsigned long summaryLen = 0;
+    long long upToId = 0;
+    int msgCount = 0;
+
+    MYSQL_BIND result[3]{};
+    result[0].buffer_type = MYSQL_TYPE_STRING;
+    result[0].buffer = summaryBuf;
+    result[0].buffer_length = sizeof(summaryBuf);
+    result[0].length = &summaryLen;
+
+    result[1].buffer_type = MYSQL_TYPE_LONGLONG;
+    result[1].buffer = &upToId;
+    result[1].is_unsigned = false;
+
+    result[2].buffer_type = MYSQL_TYPE_LONG;
+    result[2].buffer = &msgCount;
+
+    if (mysql_stmt_bind_result(stmt, result) != 0 || mysql_stmt_store_result(stmt) != 0)
+    {
+        mysql_stmt_close(stmt);
+        return false;
+    }
+
+    const int fetched = mysql_stmt_fetch(stmt);
+    if (fetched == MYSQL_NO_DATA)
+    {
+        mysql_stmt_close(stmt);
+        return true;
+    }
+    if (fetched != 0 && fetched != MYSQL_DATA_TRUNCATED)
+    {
+        mysql_stmt_close(stmt);
+        return false;
+    }
+
+    if (fetched == MYSQL_DATA_TRUNCATED && summaryLen > sizeof(summaryBuf))
+    {
+        summaryText.resize(summaryLen);
+        MYSQL_BIND fullSummary{};
+        fullSummary.buffer_type = MYSQL_TYPE_STRING;
+        fullSummary.buffer = summaryText.data();
+        fullSummary.buffer_length = summaryLen;
+        fullSummary.length = &summaryLen;
+        if (mysql_stmt_fetch_column(stmt, &fullSummary, 0, 0) != 0)
+        {
+            mysql_stmt_close(stmt);
+            return false;
+        }
+    }
+    else
+    {
+        summaryText.assign(summaryBuf, summaryLen);
+    }
+
+    summarizedUpToId = upToId;
+    summarizedMsgCount = msgCount;
+    mysql_stmt_close(stmt);
     return true;
 }
 

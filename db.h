@@ -12,7 +12,14 @@ int findPasswordHash(MYSQL *db, std::string_view username, std::string &hash);
 bool loadChatHistory(MYSQL *db,
                      long long conversationId,
                      std::vector<std::pair<std::string, std::string>> &messages,
-                     int limit = 20);
+                     int limit = 20,
+                     long long afterId = 0);
+
+bool loadConversationSummary(MYSQL *db,
+                             long long conversationId,
+                             std::string &summaryText,
+                             long long &summarizedUpToId,
+                             int &summarizedMsgCount);
 
 bool createConversation(MYSQL *db,
                         std::string_view username,
