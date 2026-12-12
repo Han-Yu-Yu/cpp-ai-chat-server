@@ -29,6 +29,7 @@
 #include "llm.h"
 #include "mq.h"
 #include "thread_pool.h"
+#include "ai_strategy.h"
 
 // 自定义函数：连接建立或断开时，由 Muduo 调用
 // 连接事件只记录日志，HTTP 请求在 onMessage 中处理。
@@ -270,6 +271,7 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
 
         // 保存当前请求带回来的ID
         std::string requestSessionId;
+        std::string requestModel = "deepseek"; // 不传 X-Model 时默认用 deepseek
 
         // 跳过请求行末尾的 CRLF，再逐行读取头字段。
         auto cursor = lineEnd + 2;
@@ -325,6 +327,10 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
                     requestSessionId = std::string(value.substr(prefix.size()));
                 }
             }
+            else if (name == "X-Model")
+            {
+                requestModel = std::string(value);
+            }
             else
             {
                 std::cout << "header [" << name << "] = [" << value << "]\n";
@@ -353,6 +359,12 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
         {
             status = "200 OK";
             responseBody = showChat();
+        }
+        else if (method == "GET" && target == "/models")
+        {
+            status = "200 OK";
+            nlohmann::json arr = StrategyFactory::instance().listNames();
+            responseBody = arr.dump();
         }
         else if (method == "GET" && target == "/slow_async")
         {
@@ -504,7 +516,13 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
                     }
                     else
                     {
-                        if (!activeConversations.tryAcquire(convId))
+                        auto strategy = StrategyFactory::instance().create(requestModel);
+                        if (!strategy)
+                        {
+                            status = "400 Bad Request";
+                            responseBody = "unsupported model: " + requestModel;
+                        }
+                        else if (!activeConversations.tryAcquire(convId))
                         {
                             status = "409 Conflict";
                             responseBody = "conversation busy";
@@ -517,7 +535,7 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
                             std::weak_ptr<muduo::net::TcpConnection> weakConn = conn;
 
                             const bool submitted = gChatPool->trySubmit(
-                                [weakConn, convId, user = std::move(user), question = std::move(question)]()
+                                [weakConn, convId, strategy, user = std::move(user), question = std::move(question)]()
                                 {
                                     // Worker 线程结束时自动释放 convId（RAII）
                                     struct ReleaseGuard
@@ -541,11 +559,12 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
                                             loadChatHistory(workerDb, convId, messages, 20, upToId))
                                         {
                                             std::cout << "[chat-worker-pool] conv=" << convId
+                                                      << " model=" << strategy->name()
                                                       << " summarized_up_to_id=" << upToId
                                                       << " summarized_count=" << summarizedCount
                                                       << " recent_msgs=" << messages.size() << '\n';
 
-                                            asyncBody = submitChat(question, messages, asyncStatus, summaryText);
+                                            asyncBody = strategy->chat(question, messages, asyncStatus, summaryText);
                                             if (asyncStatus == "200 OK")
                                             {
                                                 const std::string userMsgId = generateMessageId();
@@ -788,6 +807,7 @@ int main()
     {
         maxQueue = static_cast<std::size_t>(std::strtoull(envQ, nullptr, 10));
     }
+    registerDefaultStrategies();
     gChatPool = std::make_unique<BoundedThreadPool>(4, maxQueue);
     std::cout << "[pool] started with 4 workers, max_queue=" << maxQueue << '\n';
 
