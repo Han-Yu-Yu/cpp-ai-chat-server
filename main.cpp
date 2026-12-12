@@ -22,6 +22,8 @@
 #include <shared_mutex>
 #include <thread>
 #include <unordered_set>
+#include <chrono>
+#include <memory>
 
 #include "db.h"
 #include "llm.h"
@@ -188,6 +190,31 @@ private:
 
 ActiveConversations activeConversations;
 
+void safeSendResponse(std::weak_ptr<muduo::net::TcpConnection> weakConn,
+                      std::string response)
+{
+    auto conn = weakConn.lock();
+    if (!conn)
+    {
+        std::cout << "[conn] connection already destroyed, drop response ("
+                  << response.size() << " bytes)\n";
+        return;
+    }
+
+    conn->getLoop()->runInLoop(
+        [conn, resp = std::move(response)]()
+        {
+            if (!conn->connected())
+            {
+                std::cout << "[conn] " << conn->name()
+                          << " already disconnected, drop response ("
+                          << resp.size() << " bytes)\n";
+                return;
+            }
+            conn->send(resp);
+        });
+}
+
 // 自定义函数：收到数据时，由 Muduo 调用
 void onMessage(const muduo::net::TcpConnectionPtr &conn,
                muduo::net::Buffer *buffer,
@@ -322,6 +349,26 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
         {
             status = "200 OK";
             responseBody = showChat();
+        }
+        else if (method == "GET" && target == "/slow_async")
+        {
+            // 先消费当前请求的缓冲区字节，再交给后台线程 1 秒后跨线程回发
+            buffer->retrieve(bodyStart + contentLength);
+
+            std::weak_ptr<muduo::net::TcpConnection> weakConn = conn;
+            std::thread([weakConn]()
+                        {
+             std::this_thread::sleep_for(std::chrono::seconds(1));
+             const std::string asyncResp =
+                 "HTTP/1.1 200 OK\r\n"
+                 "Content-Type: text/plain\r\n"
+                 "Content-Length: 10\r\n"
+                 "\r\n"
+                 "async done";
+             safeSendResponse(weakConn, asyncResp); })
+                .detach();
+
+            continue; // 响应交给后台线程异步发，跳过下面同步发送
         }
         else if (method == "POST" && target == "/chat")
         {
@@ -625,7 +672,7 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
             "\r\n" +
             responseBody;
 
-        conn->send(response);
+        safeSendResponse(conn, response);
     }
 }
 
