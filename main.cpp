@@ -28,6 +28,7 @@
 #include "db.h"
 #include "llm.h"
 #include "mq.h"
+#include "thread_pool.h"
 
 // 自定义函数：连接建立或断开时，由 Muduo 调用
 // 连接事件只记录日志，HTTP 请求在 onMessage 中处理。
@@ -214,6 +215,9 @@ void safeSendResponse(std::weak_ptr<muduo::net::TcpConnection> weakConn,
             conn->send(resp);
         });
 }
+
+const char *gDbPassword = nullptr;
+std::unique_ptr<BoundedThreadPool> gChatPool;
 
 // 自定义函数：收到数据时，由 Muduo 调用
 void onMessage(const muduo::net::TcpConnectionPtr &conn,
@@ -500,43 +504,83 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
                     }
                     else
                     {
-                        ConversationGuard guard(activeConversations, convId);
-                        if (!guard.acquired())
+                        if (!activeConversations.tryAcquire(convId))
                         {
                             status = "409 Conflict";
                             responseBody = "conversation busy";
                         }
                         else
                         {
-                            std::string summaryText;
-                            long long upToId = 0;
-                            int summarizedCount = 0;
-                            std::vector<std::pair<std::string, std::string>> messages;
+                            // 注意：body 是指向 Muduo Buffer 的 string_view，必须拷贝成 string 再交给后台线程
+                            std::string question(body);
+                            std::string user = username;
+                            std::weak_ptr<muduo::net::TcpConnection> weakConn = conn;
 
-                            if (!loadConversationSummary(db, convId, summaryText, upToId, summarizedCount) ||
-                                !loadChatHistory(db, convId, messages, 20, upToId))
+                            const bool submitted = gChatPool->trySubmit(
+                                [weakConn, convId, user = std::move(user), question = std::move(question)]()
+                                {
+                                    // Worker 线程结束时自动释放 convId（RAII）
+                                    struct ReleaseGuard
+                                    {
+                                        long long id;
+                                        ~ReleaseGuard() { activeConversations.release(id); }
+                                    } releaseGuard{convId};
+
+                                    std::string asyncStatus = "500 Internal Server Error";
+                                    std::string asyncBody = "database error";
+
+                                    MYSQL *workerDb = getThreadDb(gDbPassword);
+                                    if (workerDb != nullptr)
+                                    {
+                                        std::string summaryText;
+                                        long long upToId = 0;
+                                        int summarizedCount = 0;
+                                        std::vector<std::pair<std::string, std::string>> messages;
+
+                                        if (loadConversationSummary(workerDb, convId, summaryText, upToId, summarizedCount) &&
+                                            loadChatHistory(workerDb, convId, messages, 20, upToId))
+                                        {
+                                            std::cout << "[chat-worker-pool] conv=" << convId
+                                                      << " summarized_up_to_id=" << upToId
+                                                      << " summarized_count=" << summarizedCount
+                                                      << " recent_msgs=" << messages.size() << '\n';
+
+                                            asyncBody = submitChat(question, messages, asyncStatus, summaryText);
+                                            if (asyncStatus == "200 OK")
+                                            {
+                                                const std::string userMsgId = generateMessageId();
+                                                const std::string assistantMsgId = generateMessageId();
+                                                if (!publishChatMessage(userMsgId, convId, user, "user", question) ||
+                                                    !publishChatMessage(assistantMsgId, convId, user, "assistant", asyncBody))
+                                                {
+                                                    std::cerr << "投递聊天记录到 RabbitMQ 失败\n";
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    const std::string asyncResponse =
+                                        "HTTP/1.1 " + asyncStatus + "\r\n" +
+                                        "Content-Type: text/plain\r\n" +
+                                        "Content-Length: " + std::to_string(asyncBody.size()) + "\r\n" +
+                                        "\r\n" +
+                                        asyncBody;
+
+                                    safeSendResponse(weakConn, asyncResponse);
+                                });
+
+                            if (!submitted)
                             {
-                                status = "500 Internal Server Error";
-                                responseBody = "database error";
+                                // 队列满：立刻释放 convId 并秒回 503 背压
+                                activeConversations.release(convId);
+                                status = "503 Service Unavailable";
+                                responseBody = "server busy, please retry later";
                             }
                             else
                             {
-                                std::cout << "[chat] conv=" << convId
-                                          << " summarized_up_to_id=" << upToId
-                                          << " summarized_count=" << summarizedCount
-                                          << " recent_msgs=" << messages.size() << '\n';
-
-                                responseBody = submitChat(body, messages, status, summaryText);
-                                if (status == "200 OK")
-                                {
-                                    const std::string userMsgId = generateMessageId();
-                                    const std::string assistantMsgId = generateMessageId();
-                                    if (!publishChatMessage(userMsgId, convId, username, "user", body) ||
-                                        !publishChatMessage(assistantMsgId, convId, username, "assistant", responseBody))
-                                    {
-                                        std::cerr << "投递聊天记录到 RabbitMQ 失败\n";
-                                    }
-                                }
+                                // 已成功交给后厨：I/O 线程消费完本条请求，立刻脱身去服务别的请求
+                                buffer->retrieve(bodyStart + contentLength);
+                                continue;
                             }
                         }
                     }
@@ -738,6 +782,15 @@ int main()
             onMessage(conn, buffer, receiveTime, threadDb);
         });
 
+    gDbPassword = password;
+    std::size_t maxQueue = 16;
+    if (const char *envQ = std::getenv("CHAT_POOL_MAX_QUEUE"))
+    {
+        maxQueue = static_cast<std::size_t>(std::strtoull(envQ, nullptr, 10));
+    }
+    gChatPool = std::make_unique<BoundedThreadPool>(4, maxQueue);
+    std::cout << "[pool] started with 4 workers, max_queue=" << maxQueue << '\n';
+
     server.setThreadNum(4); // 开启 4 条 I/O 子线程（主从 Reactor）
     server.start();
 
@@ -745,6 +798,7 @@ int main()
               << std::endl;
 
     loop.loop();
+    gChatPool.reset();
     // 事件循环退出后关闭数据库连接。
     mysql_close(db);
 }
