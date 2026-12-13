@@ -31,6 +31,7 @@
 #include "thread_pool.h"
 #include "ai_strategy.h"
 #include "tool_registry.h"
+#include "rag_kb.h"
 
 // 自定义函数：连接建立或断开时，由 Muduo 调用
 // 连接事件只记录日志，HTTP 请求在 onMessage 中处理。
@@ -273,7 +274,8 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
         // 保存当前请求带回来的ID
         std::string requestSessionId;
         std::string requestModel = "deepseek";
-        bool enableTools = false; // 不传 X-Model 时默认用 deepseek
+        bool enableTools = false;
+        bool enableRag = false; // 不传 X-Model 时默认用 deepseek
 
         // 跳过请求行末尾的 CRLF，再逐行读取头字段。
         auto cursor = lineEnd + 2;
@@ -337,6 +339,10 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
             {
                 enableTools = (value == "1" || value == "true");
             }
+            else if (name == "X-Enable-Rag")
+            {
+                enableRag = (value == "1" || value == "true");
+            }
             else
             {
                 std::cout << "header [" << name << "] = [" << value << "]\n";
@@ -376,6 +382,40 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
         {
             status = "200 OK";
             responseBody = ToolRegistry::instance().listToolsJson().dump();
+        }
+        else if (method == "GET" && target == "/kb")
+        {
+            status = "200 OK";
+            responseBody = KnowledgeBase::instance().listJson().dump();
+        }
+        else if (method == "POST" && target == "/kb")
+        {
+            const std::string username = sessionStore.find(requestSessionId);
+            if (username.empty())
+            {
+                status = "401 Unauthorized";
+                responseBody = "login required";
+            }
+            else if (body.empty())
+            {
+                status = "400 Bad Request";
+                responseBody = "empty knowledge content";
+            }
+            else
+            {
+                const auto bar = body.find('|');
+                std::string title = "未命名文档";
+                std::string content(body);
+                if (bar != std::string_view::npos)
+                {
+                    title = std::string(body.substr(0, bar));
+                    content = std::string(body.substr(bar + 1));
+                }
+                const long long docId = KnowledgeBase::instance().addDoc(title, content);
+                status = "200 OK";
+                nlohmann::json resp = {{"doc_id", docId}, {"title", title}};
+                responseBody = resp.dump();
+            }
         }
         else if (method == "GET" && target == "/slow_async")
         {
@@ -546,7 +586,7 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
                             std::weak_ptr<muduo::net::TcpConnection> weakConn = conn;
 
                             const bool submitted = gChatPool->trySubmit(
-                                [weakConn, convId, strategy, enableTools, user = std::move(user), question = std::move(question)]()
+                                [weakConn, convId, strategy, enableTools, enableRag, user = std::move(user), question = std::move(question)]()
                                 {
                                     // Worker 线程结束时自动释放 convId（RAII）
                                     struct ReleaseGuard
@@ -575,7 +615,29 @@ void onMessage(const muduo::net::TcpConnectionPtr &conn,
                                                       << " summarized_count=" << summarizedCount
                                                       << " recent_msgs=" << messages.size() << '\n';
 
-                                            asyncBody = enableTools ? runChatWithTools(*strategy, question, messages, asyncStatus, summaryText) : strategy->chat(question, messages, asyncStatus, summaryText);
+                                            std::string effectiveSummary = summaryText;
+                                            bool ragBlocked = false;
+                                            if (enableRag)
+                                            {
+                                                const auto hits = KnowledgeBase::instance().search(question, 3);
+                                                std::cout << "[rag] conv=" << convId << " hits=" << hits.size() << '\n';
+                                                if (hits.empty())
+                                                {
+                                                    asyncStatus = "200 OK";
+                                                    asyncBody = "知识库中未检索到与该问题相关的资料，为避免编造已拒绝回答。";
+                                                    ragBlocked = true;
+                                                }
+                                                else
+                                                {
+                                                    effectiveSummary = buildRagPrompt(hits) + (summaryText.empty() ? "" : ("\n对话早期摘要：\n" + summaryText));
+                                                }
+                                            }
+                                            if (!ragBlocked)
+                                            {
+                                                asyncBody = enableTools
+                                                                ? runChatWithTools(*strategy, question, messages, asyncStatus, effectiveSummary)
+                                                                : strategy->chat(question, messages, asyncStatus, effectiveSummary);
+                                            }
                                             if (asyncStatus == "200 OK")
                                             {
                                                 const std::string userMsgId = generateMessageId();
