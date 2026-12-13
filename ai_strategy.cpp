@@ -209,6 +209,13 @@ void registerDefaultStrategies()
                              "DASHSCOPE_API_KEY",
                              "qwen-plus"); });
 
+    f.registerStrategy("siliconflow", []()
+                       { return std::make_shared<OpenAICompatStrategy>(
+                             "siliconflow",
+                             "https://api.siliconflow.cn/v1/chat/completions",
+                             "SILICONFLOW_API_KEY",
+                             "Qwen/Qwen2.5-7B-Instruct"); });
+                             
     f.registerStrategy("mock", []()
                        { return std::make_shared<MockStrategy>(); });
 }
